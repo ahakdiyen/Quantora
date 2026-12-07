@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import bist_ai
-from bist_lens_db import ISTANBUL, attach_chart, custom_prompt, dashboard_data, initialize, save_prompt
+from bist_lens_db import ISTANBUL, attach_chart, csv_settings, custom_prompt, dashboard_data, initialize, save_csv_settings, save_prompt
 from quantora_csv import read_chart
 
 
@@ -63,6 +63,25 @@ def probe_ollama(window, on_result):
     window._root().after(100, poll)
 
 
+def usage_summary(result):
+    text = (f"{result['provider']} · {result['model']} · Giriş {result.get('input_tokens') or '—'} token"
+            f" · Çıkış {result.get('output_tokens') or '—'} token · {result['elapsed_s']} sn")
+    chart = json.loads(result["request_json"]).get("grafik_csv")
+    if chart:
+        text += f"\nCSV {chart['toplam_mum_sayisi']} mum · Gönderilen {chart['gonderilen_mum_sayisi']} mum"
+    return text
+
+
+def show_debug(parent, result):
+    window = tk.Toplevel(parent)
+    window.title("Debug · " + result["model"])
+    box = tk.Text(window, wrap="word", width=100, height=32)
+    box.pack(expand=True, fill="both")
+    box.insert("1.0", usage_summary(result) + "\n\nSistem komutu\n" + result["prompt"] +
+               "\n\nGönderilen kullanıcı JSON’u\n" + result["request_json"])
+    box.configure(state="disabled")
+
+
 class AISettings(tk.Toplevel):
     def __init__(self, parent, on_status):
         super().__init__(parent)
@@ -77,6 +96,14 @@ class AISettings(tk.Toplevel):
         self.status.pack(anchor="w", pady=(8, 10))
         self.test = tk.Button(self, text="Bağlantıyı sına", command=self.start_test)
         self.test.pack(anchor="w")
+        local_limit = csv_settings()
+        options = tk.Frame(self, bg=SURFACE)
+        options.pack(fill="x", pady=8)
+        label(options, "Ollama CSV mum limiti").pack(side="left")
+        self.csv_limit = tk.Entry(options, width=9)
+        self.csv_limit.insert(0, str(local_limit))
+        self.csv_limit.pack(side="left", padx=5)
+        tk.Button(options, text="Limiti kaydet", command=self.save_csv).pack(side="left")
         label(self, "Analiz komutu", size=13, bold=True).pack(anchor="w", pady=(20, 5))
         self.prompt = tk.Text(self, width=61, height=10, wrap="word", font=("Segoe UI", 10), undo=True)
         self.prompt.insert("1.0", custom_prompt() or bist_ai.DEFAULT_PROMPT)
@@ -89,6 +116,14 @@ class AISettings(tk.Toplevel):
         self.prompt_status.pack(anchor="w", pady=(6, 0))
         self.grab_set()
         self.start_test()
+
+    def save_csv(self):
+        try:
+            save_csv_settings(int(self.csv_limit.get()))
+        except (ValueError, sqlite3.Error):
+            self.status.configure(text="Ayar kaydedilemedi. Mum limitlerini 1–100000 arasında girin.")
+        else:
+            self.status.configure(text="CSV mum limiti kaydedildi.")
 
     def reset_analysis_prompt(self):
         self.prompt.delete("1.0", "end")
@@ -138,6 +173,7 @@ class Dashboard:
         header = tk.Frame(root, bg=BG)
         header.pack(fill="x", padx=28, pady=(23, 16))
         label(header, "Quantora", size=25, background=BG, bold=True).pack(side="left")
+        tk.Button(header, text="Manuel CSV analizi", command=self.manual_analysis).pack(side="left", padx=12)
         tk.Button(header, text="AI Ayarları", command=lambda: AISettings(root, self.set_ai_status),
                   bg=SURFACE, fg=FG, padx=12, pady=4, relief="flat").pack(side="right", padx=(16, 0))
         self.ai_status = label(header, "", color=MUTED, background=BG, bold=True)
@@ -277,6 +313,59 @@ class Dashboard:
         Thread(target=run, daemon=True).start()
         self.root.after(100, poll)
 
+    def manual_analysis(self):
+        file = filedialog.askopenfilename(parent=self.root, title="Manuel analiz için grafik seç",
+                                          filetypes=[("TradingView CSV", "*.csv")])
+        if not file:
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Manuel CSV analizi · Quantora")
+        window.configure(bg=SURFACE, padx=18, pady=16)
+        header = tk.Frame(window, bg=SURFACE)
+        header.pack(fill="x")
+        decision_badge = label(header, "", size=15, bold=True, padx=12, pady=4)
+        label(header, Path(file).name, size=14, bold=True, wraplength=420,
+              justify="left").pack(side="left")
+        status = label(window, "Grafik okunuyor ve analiz ediliyor…", color=MUTED)
+        status.pack(anchor="w", pady=8)
+        output = tk.Text(window, width=70, height=13, wrap="word", bg=BG, fg=FG, padx=10, pady=8)
+        output.configure(state="disabled")
+        output.pack(fill="both", expand=True)
+        results = Queue()
+
+        def run():
+            try:
+                start = monotonic()
+                _, chart = read_chart(file)
+                result = bist_ai.analyze_manual(chart)
+                result["elapsed_s"] = round(monotonic() - start, 2)
+                stamp = chart["analiz_mumu_acilisi"]
+                heading = f"{chart['sembol']} · Mum açılışı {stamp}"
+                body = result["price_summary"] + "\n\n" + result["reason"] + "\n\nVeri sınırı — " + result["limitation"]
+                results.put((heading, body, result))
+            except (OSError, ValueError, csv.Error, OverflowError, sqlite3.Error) as error:
+                results.put(("Analiz tamamlanamadı", str(error), None))
+
+        def poll():
+            try:
+                heading, body, result = results.get_nowait()
+            except Empty:
+                window.after(150, poll)
+                return
+            status.configure(text=heading)
+            if result:
+                decision = result["decision"]
+                decision_badge.configure(text=decision, bg=DECISION[decision], fg=BG)
+                decision_badge.pack(side="right", padx=(12, 0))
+                body += "\n\n" + usage_summary(result)
+                tk.Button(window, text="Debug", command=lambda: show_debug(window, result)).pack()
+            output.configure(state="normal")
+            output.insert("1.0", body)
+            output.configure(state="disabled")
+
+        Thread(target=run, daemon=True).start()
+        window.after(150, poll)
+
     def start_chart(self, signal, upload):
         event_id = signal["id"]
         if event_id in self.chart_jobs:
@@ -384,8 +473,14 @@ class Dashboard:
                 analysis = tk.Text(tabs, height=5, wrap="word", bg=BG, fg=FG, relief="flat",
                                    padx=9, pady=7, font=("Segoe UI", 10))
                 text = item.get("reason") or item.get("error", "")
+                if item.get("price_summary"):
+                    text = item["price_summary"] + "\n\n" + text
                 if item.get("limitation"):
                     text += "\n\nVeri sınırı — " + item["limitation"]
+                if "request_json" in item:
+                    text += "\n\n" + usage_summary(item)
+                    tk.Button(tabs.master, text=heading + " · Debug",
+                              command=lambda r=item: show_debug(self.root, r)).pack(side="bottom")
                 analysis.insert("1.0", text)
                 analysis.configure(state="disabled")
                 tabs.add(analysis, text=heading + " · " + item.get("decision", "Hata"))

@@ -17,6 +17,8 @@ python bist_masaustu.pyw
 
 Uygulama ilk açılışta yerel bir SQLite veritabanı oluşturur. **Örnekleri analiz et** ile yerel modeli deneyebilirsiniz. **AI Ayarları** bölümünden analiz komutunu değiştirebilirsiniz.
 
+**Manuel CSV analizi** ile istediğiniz tarih aralığındaki grafiği yerel Ollama ile yorumlatabilirsiniz. Dakika, günlük ve haftalık TradingView dosyalarında grafik periyodu dosya adından okunur. Uygulama mumların fiyat aralığını ve değişimini hesaplar. CSV'deki göstergeler aynı satırdaki fiyatla birlikte değerlendirilir. **AI Ayarları** içinden modele gönderilecek mum limitini değiştirebilirsiniz (varsayılan 200). Sonuç ekranındaki **Debug** düğmesi gerçek komutu ve gönderilen veriyi açar.
+
 Canlı alarmlar ve Telegram bildirimi için [webhook kurulum adımlarını](quantora-webhook.md) izleyin. Grafik dışa aktarımındaki alanlar [CSV sütun rehberinde](quantora-signal-csv.md) açıklanır.
 
 ## Kaynak ve lisans

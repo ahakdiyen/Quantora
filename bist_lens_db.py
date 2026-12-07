@@ -47,6 +47,8 @@ def initialize(path=DB_PATH):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS csv_settings (
+            id INTEGER PRIMARY KEY CHECK(id=1), ollama_limit INTEGER)""")
         db.execute("""CREATE TABLE IF NOT EXISTS chart_csv (
             event_id INTEGER PRIMARY KEY REFERENCES events(id), revision TEXT NOT NULL,
             filename TEXT NOT NULL, original BLOB NOT NULL, context TEXT NOT NULL, result TEXT
@@ -120,13 +122,30 @@ def attach_chart(event_id, filename, raw, context, path=DB_PATH):
     return revision
 
 
-def chart_context(event_id, revision, path=DB_PATH):
+def csv_settings(path=DB_PATH):
     with closing(sqlite3.connect(path)) as db:
-        row = db.execute("SELECT context FROM chart_csv WHERE event_id=? AND revision=?",
+        row = db.execute("SELECT ollama_limit FROM csv_settings WHERE id=1").fetchone()
+        return row[0] if row else 200
+
+
+def save_csv_settings(ollama_limit, path=DB_PATH):
+    if not 1 <= ollama_limit <= 100000:
+        raise ValueError("Mum limitleri 1–100000 arasında olmalı.")
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO csv_settings(id,ollama_limit) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET ollama_limit=excluded.ollama_limit", (ollama_limit,))
+
+
+def chart_context(event_id, revision, path=DB_PATH, *, signal=None):
+    with closing(sqlite3.connect(path)) as db:
+        row = db.execute("SELECT context, filename, original FROM chart_csv WHERE event_id=? AND revision=?",
                          (event_id, revision)).fetchone()
         if not row:
             raise ValueError("Grafik dosyası değişti. Güncel dosyayla tekrar deneyin.")
-        return json.loads(row[0])
+        context = json.loads(row[0])
+        if signal is not None and "grafik_mum_periyodu" not in context:
+            from quantora_csv import read_chart
+            return read_chart(row[1], signal, raw=row[2])[1]
+        return context
 
 
 def record_chart_result(event_id, revision, result, path=DB_PATH):
