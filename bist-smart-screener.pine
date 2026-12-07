@@ -1,0 +1,272 @@
+//@version=6
+indicator("BIST Smart Screener v1.2", shorttitle = "BIST Tara", overlay = false, precision = 2, max_bars_back = 500, calc_bars_count = 500)
+
+// Pine Takipçisi'nde BIST 100 Plus listesini seç, Eşleşme = 1 ile filtrele.
+// Tüm sütunlar aynı kapanmış mumu gösterir. Uzunluklar seçilen periyodun mum sayısıdır.
+const string GENERAL = "Genel fırsat skoru"
+const string RAW22 = "Matriks 22 · toparlanma"
+const string RAW200 = "Matriks 200 · düşen çizgi üstü"
+const string FALLING = "Düşeni yeni kıran"
+const string BOTTOM = "Dipten dönen"
+const string BREAKOUT = "Hacimli direnç kırılımı"
+const string TREND = "Güçlü trend devamı"
+const string RETEST = "Retest sonrası yükseliş"
+const string SQUEEZE = "Sıkışma ve hacim patlaması"
+const int AUTO_SCORE = 68
+const float AUTO_TURNOVER = 25.0
+const float AUTO_VOLUME_15 = 1.5
+const float AUTO_VOLUME_DAY = 1.3
+
+string mode = input.string(GENERAL, "Tarama modu", options = [GENERAL, RAW22, RAW200, FALLING, BOTTOM, BREAKOUT, TREND, RETEST, SQUEEZE], tooltip = "BIST paylarında 15 dk veya 1 gün ile başlayın. Genel mod altı BIST formasyonundan en az birini ve asgari skoru arar. İki Matriks modu yalnız fiyatla çalışır.")
+float touchTicks = input.float(0.5, "Trend çizgisine temas toleransı (fiyat adımı)", minval = 0, maxval = 5, step = 0.5, tooltip = "Matriks TREND uyarlamasında tepe ile çizgi arasındaki azami uzaklık. 0, hesaplama yuvarlaması dışında tam eşitlik arar.")
+const string BIST_FILTERS = "BIST taramaları"
+int scoreFloor = input.int(AUTO_SCORE, "Genel tarama için asgari skor", minval = 0, maxval = 100, group = BIST_FILTERS, tooltip = "Manuel tarama ve otomatik profili olmayan gün içi aralıklar için kullanılır. 15 dk ve 1 gün otomatik profillerinde eşik 68 puandır.")
+float minTurnover = input.float(AUTO_TURNOVER, "Asgari ortalama günlük işlem hacmi (milyon TL)", minval = 0, step = 5, group = BIST_FILTERS, tooltip = "Önceki 20 tamamlanmış günün tahmini ortalaması. 15 dk ve 1 gün otomatik genel taramasında 25 milyon TL kullanılır. Manuel genel taramada ve özel BIST taramalarında 0 bu sınırı kaldırır. Matriks modları yalnızca fiyata bakar.")
+bool requireIndex = input.bool(false, "20 günlük getirisi XU100'ü aşsın", group = BIST_FILTERS, tooltip = "Son tamamlanmış işlem gününe kadar karşılaştırılır. İki Matriks moduna uygulanmaz.")
+bool requireIndexUp = input.bool(false, "XU100 AL durumunda olsun", group = BIST_FILTERS, tooltip = "Seçilen periyotta son kapanmış XU100 mumunun kapanışı EMA 50 üzerinde olmalı. Endeks verisi eksikse onay verilmez. İki Matriks moduna uygulanmaz.")
+float intradayVolume = input.float(AUTO_VOLUME_15, "Gün içi kırılım için göreceli hacim (kat)", minval = 0.1, step = 0.1, group = BIST_FILTERS)
+float dailyVolume = input.float(AUTO_VOLUME_DAY, "Günlük kırılım için göreceli hacim (kat)", minval = 0.1, step = 0.1, group = BIST_FILTERS)
+float intradayDrawdown = input.float(2.5, "Gün içi dipten dönüş için geri çekilme (%)", minval = 0.1, maxval = 99, step = 0.5, group = BIST_FILTERS)
+float dailyDrawdown = input.float(8, "Günlük dipten dönüş için geri çekilme (%)", minval = 0.1, maxval = 99, step = 0.5, group = BIST_FILTERS)
+
+const string GENERAL_FILTERS = "Genel fırsat skoru · filtreler"
+string filterMode = input.string("Otomatik", "Filtreleme", options = ["Otomatik", "Manuel"], group = GENERAL_FILTERS, active = mode == GENERAL, tooltip = "Otomatik profil 15 dk veya 1 gün seçildiğinde devreye girer. Diğer gün içi aralıklarda mevcut formasyon, skor ve likidite kuralları kullanılır. Manuel seçimde skor ve TL hacmi üstteki BIST ayarlarından, ek filtreler buradan değiştirilir.")
+bool manualGeneral = mode == GENERAL and filterMode == "Manuel"
+float manualRsiMin = input.float(0, "RSI (14) alt sınır", minval = 0, maxval = 100, group = GENERAL_FILTERS, inline = "rsi", active = manualGeneral)
+float manualRsiMax = input.float(100, "Üst sınır", minval = 0, maxval = 100, group = GENERAL_FILTERS, inline = "rsi", active = manualGeneral)
+bool useManualCci = input.bool(false, "CCI (14) sınırı", group = GENERAL_FILTERS, inline = "cci", active = manualGeneral)
+float manualCciFloor = input.float(-100, "Üzerinde", group = GENERAL_FILTERS, inline = "cci", active = manualGeneral and useManualCci)
+float manualRelVolume = input.float(0, "Asgari göreceli hacim (kat)", minval = 0, step = 0.1, group = GENERAL_FILTERS, active = manualGeneral, tooltip = "0 genel hacim filtresini kapatır. Hacimli kırılım formasyonları kendi hacim eşiklerini kullanır.")
+bool useManualPrice = input.bool(false, "Fiyat değişimi (%)", group = GENERAL_FILTERS, inline = "price", active = manualGeneral)
+float manualPriceFloor = input.float(0, "Üzerinde (%)", minval = -100, step = 0.1, group = GENERAL_FILTERS, inline = "price", active = manualGeneral and useManualPrice)
+if barstate.isfirst and manualGeneral and manualRsiMin > manualRsiMax
+    runtime.error("Manuel filtrelerde RSI alt sınırı üst sınırı aşamaz.")
+
+bool fifteenMinutes = timeframe.period == "15"
+bool oneDay = timeframe.isdaily and timeframe.multiplier == 1
+bool autoGeneral = mode == GENERAL and filterMode == "Otomatik" and (fifteenMinutes or oneDay)
+
+// TREND(n,-1,D) uyarlaması. Önceki n mumdaki onaylı tepeler arasından en yüksek tepeyi
+// ve sonrasındaki tepeleri üstten kapsayan en yatık düşen doğruyu seçer. Eşit yükseklikte
+// son tepe esas alınır. Bugünkü mum, doğruyu kuran tepeler arasına giremez.
+const int WING = 2
+float pivotHigh = ta.pivothigh(high, WING, WING)
+
+touches(float barHigh, float projected) =>
+    math.abs(barHigh - projected) <= syminfo.mintick * (touchTicks + 0.000001)
+
+fallingLine(simple int length, float pivots, simple bool findPair) =>
+    int anchorAge = na
+    float anchor = na
+    float slope = na
+    if not na(high[length])
+        for age = length - WING to WING + 1
+            float peak = pivots[age - WING]
+            if not na(peak)
+                if na(anchor) or peak >= anchor
+                    anchor := peak
+                    anchorAge := age
+                    slope := na
+                else
+                    float candidate = (peak - anchor) / (anchorAge - age)
+                    slope := na(slope) ? candidate : math.max(slope, candidate)
+    float level = anchor + slope * anchorAge
+    int touchAge = na
+    int pairAge = na
+    if not na(level)
+        // BS ve BS2 aynı doğru üzerinde ölçülür. Çiftin yaşı daha yeni temasın yaşıdır.
+        for age = 0 to anchorAge
+            float projected = level - slope * age
+            if touches(high[age], projected)
+                if na(touchAge)
+                    touchAge := age
+                if not findPair
+                    break
+                if age + 10 <= anchorAge and touches(high[age + 10], projected - slope * 10)
+                    pairAge := age
+                    break
+    [level, slope, touchAge, pairAge]
+
+[line22, _, touchAge22, _] = fallingLine(22, pivotHigh, false)
+[line200, slope200, _, pairAge200] = fallingLine(200, pivotHigh, true)
+
+// Görseldeki REF(C,BARS), 22 mum önceki kapanış olarak alınır. LASTVALUE(BS2)
+// her tarama anında o anda bilinen son temas çiftinin yaşıdır.
+bool matrix22 = close < close[22] * 0.92 and touchAge22 > 3 and close > close[1]
+bool matrix200 = line200 > 0 and close > line200 and pairAge200 > 50
+
+pctChange(float current, float previous) =>
+    previous > 0 ? 100 * (current - previous) / previous : na
+
+float volumeChange = pctChange(volume, volume[1])
+float priceChange = pctChange(close, close[1])
+float rsi14 = ta.rsi(close, 14)
+float cci14 = ta.cci(hlc3, 14)
+
+// 15 dk hacmi aynı borsa saatindeki son 10 mevcut seansla kıyaslanır.
+// Açılış mumu açılışlarla karşılaştırılır. Güncel mum ortalamaya sonradan eklenir.
+sameTimeMean(float amount) =>
+    const int DEPTH = 10
+    var array<float> samples = array.new<float>(1440 * DEPTH, na)
+    var array<int> nextSlot = array.new<int>(1440, 0)
+    int minuteOfDay = hour * 60 + minute
+    int base = minuteOfDay * DEPTH
+    float total = 0.0
+    int count = 0
+    for j = 0 to DEPTH - 1
+        float sample = array.get(samples, base + j)
+        if not na(sample)
+            total += sample
+            count += 1
+    if barstate.isconfirmed and not na(amount)
+        int next = array.get(nextSlot, minuteOfDay)
+        array.set(samples, base + next, amount)
+        array.set(nextSlot, minuteOfDay, (next + 1) % DEPTH)
+    count >= 3 ? total / count : na
+
+float rollingVolume = ta.sma(volume, 20)
+float volumeBase = fifteenMinutes ? sameTimeMean(volume) : rollingVolume[1]
+float relVolume = volumeBase > 0 ? volume / volumeBase : na
+float minRelVolume = timeframe.isintraday ? intradayVolume : dailyVolume
+bool highVolume = relVolume >= minRelVolume
+
+// [1] günlük bağlamda alınır. Böylece taramada günün tamamlanmamış hacmi veya
+// XU100 kapanışı kullanılmaz. Ortalama TL tutarı HLC3 × pay adedi üzerinden tahmindir.
+[turnoverM, stockReturn20] = request.security(syminfo.tickerid, "1D", [ta.sma(hlc3 * volume, 20)[1] / 1000000, ta.roc(close, 20)[1]], lookahead = barmerge.lookahead_on)
+float indexReturn20 = request.security("BIST:XU100", "1D", ta.roc(close, 20)[1], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+float indexSpread = stockReturn20 - indexReturn20
+// Endeks durumu aynı kapanış zamanına ait mumdan alınır. Eksik mumda önceki durum taşınmaz.
+[indexClose, indexEma50, indexBarEnd, indexHistory] = request.security("BIST:XU100", timeframe.period, [close, math.round_to_mintick(ta.ema(close, 50)), time_close, close[49]], gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+bool indexStateReady = indexBarEnd == time_close and not na(indexClose) and not na(indexEma50) and not na(indexHistory)
+int indexState = indexStateReady ? (indexClose > indexEma50 ? 1 : indexClose < indexEma50 ? -1 : 0) : na
+bool universe = str.startswith(syminfo.prefix, "BIST") and syminfo.type == "stock" and syminfo.currency == "TRY"
+bool validPeriod = timeframe.isintraday or oneDay
+bool eligible = universe and validPeriod
+float turnoverFloor = autoGeneral ? AUTO_TURNOVER : minTurnover
+bool bistFilters = volume > 0 and (turnoverFloor == 0 or turnoverM >= turnoverFloor) and (not requireIndex or indexSpread > 0) and (not requireIndexUp or indexState == 1)
+
+float ema20 = ta.ema(close, 20)
+float ema50 = ta.ema(close, 50)
+float atr14 = ta.atr(14)
+float buffer = 0.10 * atr14[1]
+bool green = close > open
+float resistance = ta.highest(high[1], 20)
+float distanceToResistance = close > 0 ? 100 * (resistance - close) / close : na
+
+// Bugünkü ve önceki kapanış aynı doğrunun ilgili mumdaki seviyesiyle kıyaslanır.
+bool freshBreak = line200 > 0 and close[1] <= line200 - slope200 and close > line200 + buffer and green and highVolume
+bool volumeBreak = not na(high[20]) and close > resistance + buffer and green and highVolume
+
+// Önce tepe (6–22 mum önce), sonra dip (önceki 5 mum), ardından önceki mumun
+// en yükseği üzerinde kapanış ve iki momentum göstergesinde iyileşme aranır.
+float earlierPeak = ta.highest(high[6], 17)
+float recentLow = ta.lowest(low[1], 5)
+float pullback = earlierPeak > 0 ? 100 * (earlierPeak - recentLow) / earlierPeak : na
+float minDrawdown = timeframe.isintraday ? intradayDrawdown : dailyDrawdown
+bool bottomTurn = not na(high[22]) and pullback >= minDrawdown and close > high[1] and green and rsi14 > rsi14[1] and cci14 > cci14[1]
+
+donchianMid(simple int length) =>
+    (ta.highest(high, length) + ta.lowest(low, length)) / 2
+
+float tenkan = donchianMid(9)
+float kijun = donchianMid(26)
+float spanA = (tenkan + kijun) / 2
+float spanB = donchianMid(52)
+// TradingView Ichimoku varsayılan 26 dönemlik gösteriminde çizim kayması 25 mumdur.
+bool bullishCloud = close > math.max(spanA[25], spanB[25]) and spanA[25] > spanB[25] and tenkan > kijun
+[diPlus, diMinus, adx] = ta.dmi(14, 14)
+bool strongTrend = not na(high[76]) and bullishCloud and close > ema20 and ema20 > ema50 and ema50 > ema50[5] and diPlus > diMinus and adx >= 20 and rsi14 > 50
+
+// Bir hacimli kırılımın direnci ve ATR bandı sabitlenir. Sonraki 1–10 mumda
+// yukarıdan gelen ilk başarılı test sayılır. Alt bant altında kapanış kurulumu bozar.
+var float retestLevel = na
+var float retestBand = na
+var int breakoutBar = na
+bool retest = false
+if barstate.isconfirmed
+    if not na(retestLevel)
+        bool expired = bar_index - breakoutBar > 10
+        bool failed = close < retestLevel - retestBand
+        retest := not expired and close[1] >= retestLevel and low <= retestLevel + retestBand and low >= retestLevel - retestBand and close > retestLevel and green
+        if expired or failed or retest
+            retestLevel := na
+            retestBand := na
+            breakoutBar := na
+    if volumeBreak and na(retestLevel) and not retest
+        retestLevel := resistance
+        retestBand := 0.35 * atr14[1]
+        breakoutBar := bar_index
+
+float basis = ta.sma(close, 20)
+float deviation = ta.stdev(close, 20)
+float bandWidth = basis > 0 ? 400 * deviation / basis : na
+float widthRank = ta.percentrank(bandWidth, 60)
+float recentRank = ta.lowest(widthRank[1], 3)
+bool squeezeBreak = recentRank <= 20 and bandWidth > bandWidth[1] and close > basis[1] + 2 * deviation[1] and close > high[1] and green and highVolume
+
+bool hasSetup = freshBreak or bottomTurn or volumeBreak or strongTrend or retest or squeezeBreak
+// Skor 0–100 aralığındadır. Kurulum 30, EMA eğilimi 20, RSI ve CCI toplam 20, hacim 20,
+// kapanışın mum içindeki konumu 10. Eşik ve ağırlıklar başlangıç değerleridir.
+float trendPoints = (close > ema20 ? 10 : 0) + (ema20 > ema50 ? 10 : 0)
+float rsiPoints = 10 * math.min(1, math.max(0, (rsi14 - 40) / 25))
+float cciPoints = 10 * math.min(1, math.max(0, (cci14 + 100) / 200))
+float volumePoints = 10 * math.min(2, relVolume)
+float closePoints = high > low ? 10 * (close - low) / (high - low) : 0
+float score = not na(close[49]) ? math.round((hasSetup ? 30 : 0) + trendPoints + rsiPoints + cciPoints + volumePoints + closePoints) : na
+
+// Profil, altı formasyonun hesaplanmasından sonra genel eşleşmeyi süzer.
+// Fiyat değişimi önceki kapanışa göredir. RSI aralığının iki ucu da dahildir.
+bool profilePass = if autoGeneral
+    float rsiLow = fifteenMinutes ? 50 : 45
+    float rsiHigh = fifteenMinutes ? 75 : 70
+    float volumeFloor = fifteenMinutes ? AUTO_VOLUME_15 : AUTO_VOLUME_DAY
+    rsi14 >= rsiLow and rsi14 <= rsiHigh and cci14 > -100 and relVolume >= volumeFloor and (not fifteenMinutes or priceChange > 0)
+else if manualGeneral
+    bool rsiPass = rsi14 >= manualRsiMin and rsi14 <= manualRsiMax
+    bool cciPass = not useManualCci or cci14 > manualCciFloor
+    bool volumePass = manualRelVolume == 0 or relVolume >= manualRelVolume
+    bool pricePass = not useManualPrice or priceChange > manualPriceFloor
+    rsiPass and cciPass and volumePass and pricePass
+else
+    true
+int generalScoreFloor = autoGeneral ? AUTO_SCORE : scoreFloor
+bool bistMatch = switch mode
+    FALLING  => freshBreak
+    BOTTOM   => bottomTurn
+    BREAKOUT => volumeBreak
+    TREND    => strongTrend
+    RETEST   => retest
+    SQUEEZE  => squeezeBreak
+    => hasSetup and score >= generalScoreFloor and profilePass
+bool selected = eligible and (mode == RAW22 ? matrix22 : mode == RAW200 ? matrix200 : bistFilters and bistMatch)
+
+// Açık mum sırasında bütün sütunlar birlikte son kapanışta kalır.
+int k = barstate.isconfirmed ? 0 : 1
+plot(selected[k] ? 1 : 0, "Eşleşme", display = display.data_window)
+plot(eligible ? score[k] : na, "Fırsat skoru", color = selected[k] ? color.teal : color.gray, linewidth = 2)
+plot(eligible and matrix22[k] ? 1 : 0, "Matriks 22", display = display.data_window)
+plot(eligible and matrix200[k] ? 1 : 0, "Matriks 200", display = display.data_window)
+plot(volume[k], "Hacim", format = format.volume, display = display.data_window)
+plot(volume[1 + k], "Önceki hacim", format = format.volume, display = display.data_window)
+plot(volumeChange[k], "Hacim değişimi (%)", display = display.data_window)
+plot(priceChange[k], "Fiyat değişimi (%)", display = display.data_window)
+plot(rsi14[k], "RSI (14)", display = display.data_window)
+plot(cci14[k], "CCI (14)", display = display.data_window)
+
+// İsteğe göre eklenebilen sütunlar. Mod sütunlarına da aynı BIST filtreleri uygulanır.
+plot(relVolume[k], "Göreceli hacim (kat)", display = display.data_window)
+plot(turnoverM[k], "Günlük ort. hacim (milyon TL)", display = display.data_window)
+plot(eligible ? indexState[k] : na, "XU100 durumu (1 AL, 0 BEKLE, -1 SAT)", precision = 0, display = display.data_window)
+plot(indexSpread[k], "XU100 getiri farkı (yüzde puan)", display = display.data_window)
+plot(distanceToResistance[k], "20 mumluk dirence mesafe (%)", display = display.data_window)
+plot(line22[k], "22 mumluk düşen çizgi", display = display.data_window)
+plot(line200[k], "200 mumluk düşen çizgi", display = display.data_window)
+plot(touchAge22[k], "22 · son temasın yaşı", display = display.data_window)
+plot(pairAge200[k], "200 · son temas çiftinin yaşı", display = display.data_window)
+bool showBist = eligible and bistFilters[k]
+plot(showBist and freshBreak[k] ? 1 : 0, FALLING, display = display.data_window)
+plot(showBist and bottomTurn[k] ? 1 : 0, BOTTOM, display = display.data_window)
+plot(showBist and volumeBreak[k] ? 1 : 0, BREAKOUT, display = display.data_window)
+plot(showBist and strongTrend[k] ? 1 : 0, TREND, display = display.data_window)
+plot(showBist and retest[k] ? 1 : 0, RETEST, display = display.data_window)
+plot(showBist and squeezeBreak[k] ? 1 : 0, SQUEEZE, display = display.data_window)

@@ -1,0 +1,777 @@
+//@version=6
+// AI Agent Lens, MIT — https://github.com/roan-maverick/tradingview-indicator-for-ai-agents
+// Original code released under the MIT License: https://opensource.org/licenses/MIT
+// BIST spot uyarlaması. Grafik ve AL/SAT alarmları kapanan mumla çalışır.
+// Referanslar: TradingView Supertrend (ATR); Kıvanç Özbilgiç, SuperTrend (r6dAP7yi).
+// Klasik Lens v1 JSON verisi ayrı ve isteğe bağlıdır.
+indicator("Quantora Signal v2", precision = 8, overlay = true, max_labels_count = 500, max_boxes_count = 500, max_lines_count = 500)
+
+const string G_SIG = "BIST spot sinyalleri"
+const string G_TRD = "Eğilim ve momentum"
+const string G_VOL = "Hacim ve oynaklık"
+const string G_STR = "Fiyat yapısı"
+const string G_RSK = "Pozisyon ve çıkış"
+const string G_TST = "Grafik üzerindeki geçmiş test"
+const string G_VIS = "Görünüm"
+const string G_AGT = "Klasik Lens · isteğe bağlı JSON"
+const string G_TEL = "Telegram · BIST spot"
+
+int scoreThreshold = input.int(70, "AL puanı eşiği", minval = 50, maxval = 100, group = G_SIG, tooltip = "Beş bileşenin toplamı 100 puandır. Puan bir başarı yüzdesi değildir.", display = display.none)
+string indexMode = input.string("Bilgi", "XU100 kullanımı", options = ["Bilgi", "Zorunlu onay", "Kapalı"], group = G_SIG, tooltip = "Bilgi: XU100 durumu panelde görünür, AL koşuluna girmez. Zorunlu onay: son tamamlanmış endeks kapanışı EMA 50 üzerinde olmalı. Günlük ve gün içi grafikte önceki işlem günü kullanılır.", display = display.none)
+bool blockHighVol = input.bool(true, "Çok yüksek oynaklıkta yeni AL sinyalini engelle", group = G_SIG, tooltip = "Spot kuralı ATR / kapanış oranının son mumlardaki yüzdelik sırasını kullanır. SAT için bu filtre uygulanmaz.", display = display.none)
+bool autoHtf = input.bool(true, "Üst zaman dilimini otomatik seç", group = G_SIG, tooltip = "Bir saatten küçük grafikte 1 saat, gün içinin kalanında 1 gün, günlükte 1 hafta, haftalıkta 1 ay kullanılır.", display = display.none)
+string manualHtf = input.timeframe("1W", "Elle seçilen üst dilim", group = G_SIG, display = display.none)
+int htfEmaLen = input.int(50, "Üst dilim EMA uzunluğu", minval = 2, maxval = 500, group = G_SIG, display = display.none)
+float stFactor = input.float(3.0, "Supertrend ATR çarpanı", minval = 0.1, step = 0.1, group = G_SIG, display = display.none)
+int stLen = input.int(10, "Supertrend ATR uzunluğu", minval = 2, group = G_SIG, display = display.none)
+
+int emaFastLen = input.int(20, "Hızlı EMA", minval = 2, group = G_TRD, display = display.none)
+int emaMidLen = input.int(50, "Orta EMA", minval = 2, group = G_TRD, display = display.none)
+int emaSlowLen = input.int(200, "Yavaş EMA", minval = 2, group = G_TRD, display = display.none)
+int slopeLen = input.int(5, "Yavaş EMA eğimi için mum sayısı", minval = 1, group = G_TRD, display = display.none)
+int rsiLen = input.int(14, "RSI uzunluğu", minval = 2, group = G_TRD, display = display.none)
+float rsiOB = input.float(75, "RSI aşırı alım seviyesi", minval = 50, maxval = 100, group = G_TRD, display = display.none)
+float rsiOS = input.float(25, "RSI aşırı satım seviyesi", minval = 0, maxval = 50, group = G_TRD, display = display.none)
+int adxLen = input.int(14, "ADX / DMI uzunluğu", minval = 2, group = G_TRD, display = display.none)
+float adxTrend = input.float(20, "ADX eğilim eşiği", minval = 0, maxval = 100, group = G_TRD, display = display.none)
+int volLen = input.int(20, "Hacim ortalaması uzunluğu", minval = 2, group = G_VOL, display = display.none)
+int atrLen = input.int(14, "Risk için ATR uzunluğu", minval = 2, group = G_VOL, display = display.none)
+int atrPctLen = input.int(100, "Oynaklık sıralaması için mum sayısı", minval = 10, group = G_VOL, display = display.none)
+float highVolPct = input.float(90, "Çok yüksek oynaklık yüzdeliği", minval = 50, maxval = 100, group = G_VOL, display = display.none)
+int swingLen = input.int(5, "Tepe ve dip onayı için her yandaki mum sayısı", minval = 1, group = G_STR, display = display.none)
+float stopAtr = input.float(1.5, "Zarar kes mesafesi (ATR)", minval = 0.1, step = 0.1, group = G_RSK, display = display.none)
+float t1R = input.float(1.5, "İlk hedef (R, izleme seviyesi)", minval = 0.1, step = 0.1, group = G_RSK, display = display.none)
+float t2R = input.float(3.0, "İkinci hedef (R, kapanışta SAT)", minval = 0.1, step = 0.1, group = G_RSK, tooltip = "1R, AL sinyali anındaki ATR × zarar kes çarpanıdır. Zarar kes ve ikinci hedef kapanışla onaylanır. İlk hedef kısmi satış yapmaz.", display = display.none)
+float minNetT1 = input.float(0.50, "İlk hedef için asgari net hareket (%)", minval = 0.0, maxval = 100, step = 0.05, group = G_RSK, tooltip = "Yeni BIST AL sinyali için kapanıştan ilk ATR hedefine tahmini net hareket. Testteki tek yön maliyet hem alışa hem satışa uygulanır. 0 filtreyi kapatır.", display = display.none)
+if barstate.isfirst and t2R <= t1R
+    runtime.error("İkinci hedef ilk hedeften büyük olmalı.")
+
+bool showStats = input.bool(true, "BIST ve klasik AL karşılaştırmasını göster", group = G_TST, tooltip = "Klasik Lens AL etiketleri kontrol grubudur. İki sütun aynı spot çıkışlarını, sonraki mum açılışını ve maliyeti kullanır. İşlem getirileri yalnız kapanan işlemleri içerir. Al-tut ilk uygun açılıştan son uygun kapanışa değerlenir.", display = display.none)
+int testStart = input.time(timestamp("01 Jan 2024 00:00 +0300"), "Test başlangıcı (dahil)", group = G_TST, display = display.none)
+int testEnd = input.time(timestamp("31 Dec 2099 23:59 +0300"), "Test sonu (dahil)", group = G_TST, display = display.none)
+float sideCost = input.float(0.10, "Tek yön komisyon + kayma (%)", minval = 0.0, maxval = 10, step = 0.01, group = G_TST, tooltip = "Her alışta ve satışta ayrı uygulanır. Hem geçmiş test hem AL için asgari net hareket filtresi bu maliyeti kullanır.", display = display.none)
+if barstate.isfirst and testEnd < testStart
+    runtime.error("Test bitişi başlangıçtan önce olamaz.")
+
+bool showPanel = input.bool(true, "Karar panelini göster", group = G_VIS, display = display.none)
+bool fullPanel = input.bool(false, "Ayrıntılı gösterge satırlarını göster", group = G_VIS, display = display.none)
+string panelPosIn = input.string("Sağ üst", "Panel konumu", options = ["Sağ üst", "Sol üst", "Sağ alt", "Sol alt", "Sağ orta"], group = G_VIS, display = display.none)
+string panelSizeIn = input.string("Küçük", "Panel yazısı", options = ["Çok küçük", "Küçük", "Normal"], group = G_VIS, display = display.none)
+bool showMarkers = input.bool(true, "AL ve SAT etiketlerini göster", group = G_VIS, display = display.none)
+bool showSt = input.bool(true, "Supertrend çizgisini göster", group = G_VIS, display = display.none)
+bool showTrade = input.bool(false, "İşlem kutularını ve hedefleri göster", group = G_VIS, display = display.none)
+bool showEmas = input.bool(false, "EMA şeridini göster", group = G_VIS, display = display.none)
+bool showLevels = input.bool(false, "Önceki gün seviyeleri ve seans VWAP çizgisi", group = G_VIS, display = display.none)
+bool showStructure = input.bool(false, "Onaylanan tepe, dip ve kırılımları göster", group = G_VIS, tooltip = "Noktalar tepe veya dibin onaylandığı mumda görünür.", display = display.none)
+bool colorCandles = input.bool(false, "Mumları puana göre renklendir", group = G_VIS, display = display.none)
+bool showRegimeBg = input.bool(false, "Piyasa durumuna göre zemini renklendir", group = G_VIS, display = display.none)
+
+string packetMode = input.string("Kapalı", "Klasik v1 JSON bildirimi", options = ["Kapalı", "Her kapanış", "Klasik sinyal ve işlem güncellemesi"], group = G_AGT, tooltip = "Eski çift yönlü Lens kurallarını ve İngilizce veri şemasını kullanır. Grafikteki spot sinyalleri için Quantora Signal AL / SAT alarm koşulunu seçin.", display = display.none)
+string htfTf = input.timeframe("240", "Klasik Lens üst zaman dilimi", group = G_AGT, tooltip = "Yüklenen sürümün 4 saatlik varsayılanı, karşılaştırmadaki eski AL kuralına ve klasik JSON'a aittir.", display = display.none)
+int recentCount = input.int(5, "Paketteki son mum sayısı", minval = 1, maxval = 10, group = G_AGT, display = display.none)
+bool showPreview = input.bool(false, "Klasik JSON verisini önizle", group = G_AGT, display = display.none)
+bool sendTelegram = input.bool(false, "Telegram JSON gönder", group = G_TEL, tooltip = "Any alert() function call alarmında BIST spot olaylarını Telegram biçiminde gönderir. Bu mod açıkken aynı alarmdan klasik paket gönderilmez.", display = display.none)
+string telegramChatId = str.trim(input.string("", "Telegram sohbet kimliği", group = G_TEL, tooltip = "Sayısal chat_id. Quantora Signal AL alarmı bu kimliği ayarlardan alır. Grup ve kanal kimlikleri eksiyle başlayabilir. Bot tokenını bu alana yazmayın.", display = display.none))
+bool telegramT1 = input.bool(true, "İlk hedef kapanışını bildir", group = G_TEL, display = display.none)
+float telegramChatNumber = str.tonumber(telegramChatId)
+bool telegramChatReady = str.match(telegramChatId, "^-?[0-9]+$") != "" and not na(telegramChatNumber) and telegramChatNumber != 0 and math.abs(telegramChatNumber) < 4503599627370496.0
+if barstate.isfirst and sendTelegram and not telegramChatReady
+    runtime.error("Telegram modu için sayısal sohbet kimliği girin.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+// COLORS
+// ═════════════════════════════════════════════════════════════════════════════
+color C_BULL   = #00E676
+color C_BEAR   = #FF5252
+color C_NEUT   = #787B86
+color C_WARN   = #FFD740
+color C_CYAN   = #00E5FF
+color C_PURPLE = #B388FF
+color C_BG     = #0B0E14
+color C_HEAD   = #161B26
+color C_TEXT   = #E0E3EB
+
+// ═════════════════════════════════════════════════════════════════════════════
+// CORE CALCULATIONS
+// ═════════════════════════════════════════════════════════════════════════════
+float emaF = ta.ema(close, emaFastLen)
+float emaM = ta.ema(close, emaMidLen)
+float emaS = ta.ema(close, emaSlowLen)
+float rsiV = ta.rsi(close, rsiLen)
+[macdLine, macdSignal, macdHist] = ta.macd(close, 12, 26, 9)
+[diPlus, diMinus, adxV] = ta.dmi(adxLen, adxLen)
+float atrV    = ta.atr(atrLen)
+float atrPct  = ta.percentrank(atrV, atrPctLen)
+float volAvg  = ta.sma(volume, volLen)
+float relVol  = volAvg > 0 ? volume / volAvg : na
+float vwapV   = ta.vwap(hlc3)
+
+// Previous day high and low (no lookahead leak)
+[pdh, pdl] = request.security(syminfo.tickerid, "1D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+// Higher-timeframe bias (no lookahead leak)
+bool htfValid = timeframe.in_seconds(htfTf) > timeframe.in_seconds()
+[htfClose, htfEma] = request.security(syminfo.tickerid, htfTf, [close[1], ta.ema(close, htfEmaLen)[1]], lookahead = barmerge.lookahead_on)
+int htfBias = not htfValid ? 0 : htfClose > htfEma ? 1 : htfClose < htfEma ? -1 : 0
+string htfBiasStr = not htfValid ? "N/A" : htfBias == 1 ? "UP" : htfBias == -1 ? "DOWN" : "FLAT"
+
+// Trend description
+string stackStr = emaF > emaM and emaM > emaS ? "BULLISH" : emaF < emaM and emaM < emaS ? "BEARISH" : "MIXED"
+string slopeStr = emaS > emaS[slopeLen] ? "RISING" : emaS < emaS[slopeLen] ? "FALLING" : "FLAT"
+
+// ═════════════════════════════════════════════════════════════════════════════
+// REGIME
+// ═════════════════════════════════════════════════════════════════════════════
+bool trendUp   = close > emaS and emaS > emaS[slopeLen] and adxV >= adxTrend
+bool trendDown = close < emaS and emaS < emaS[slopeLen] and adxV >= adxTrend
+bool highVol   = atrPct >= highVolPct
+string regime  = highVol ? "HIGH_VOLATILITY" : trendUp ? "TREND_UP" : trendDown ? "TREND_DOWN" : "RANGE"
+int regimeCode = highVol ? 2 : trendUp ? 1 : trendDown ? -1 : 0
+
+// ═════════════════════════════════════════════════════════════════════════════
+// CONFLUENCE SCORES (0 to 100, five factors worth 20 points each)
+// ═════════════════════════════════════════════════════════════════════════════
+bool bullBar = close > open
+bool bearBar = close < open
+
+int lTrend = (emaF > emaM ? 7 : 0) + (emaM > emaS ? 7 : 0) + (close > emaF ? 6 : 0)
+int sTrend = (emaF < emaM ? 7 : 0) + (emaM < emaS ? 7 : 0) + (close < emaF ? 6 : 0)
+
+int lMom = (rsiV > 50 ? (rsiV >= rsiOB ? 4 : 10) : 0) + (macdHist > 0 ? 5 : 0) + (macdHist > macdHist[1] ? 5 : 0)
+int sMom = (rsiV < 50 ? (rsiV <= rsiOS ? 4 : 10) : 0) + (macdHist < 0 ? 5 : 0) + (macdHist < macdHist[1] ? 5 : 0)
+
+int lStr = (diPlus > diMinus ? 10 : 0) + (diPlus > diMinus and adxV >= adxTrend ? 10 : 0)
+int sStr = (diMinus > diPlus ? 10 : 0) + (diMinus > diPlus and adxV >= adxTrend ? 10 : 0)
+
+int lVol = bullBar and relVol >= 1.5 ? 20 : bullBar and relVol >= 1.0 ? 12 : bullBar ? 6 : 0
+int sVol = bearBar and relVol >= 1.5 ? 20 : bearBar and relVol >= 1.0 ? 12 : bearBar ? 6 : 0
+
+int lHtf = htfBias == 1 ? 20 : htfBias == 0 ? 10 : 0
+int sHtf = htfBias == -1 ? 20 : htfBias == 0 ? 10 : 0
+
+int longScore  = lTrend + lMom + lStr + lVol + lHtf
+int shortScore = sTrend + sMom + sStr + sVol + sHtf
+
+// ═════════════════════════════════════════════════════════════════════════════
+// MARKET STRUCTURE (confirmed swing pivots, no repainting)
+// ═════════════════════════════════════════════════════════════════════════════
+float ph = ta.pivothigh(high, swingLen, swingLen)
+float pl = ta.pivotlow(low, swingLen, swingLen)
+var float swingH1 = na
+var float swingH2 = na
+var float swingL1 = na
+var float swingL2 = na
+if not na(ph)
+    swingH2 := swingH1
+    swingH1 := ph
+if not na(pl)
+    swingL2 := swingL1
+    swingL1 := pl
+
+string structBias = swingH1 > swingH2 and swingL1 > swingL2 ? "BULLISH" : swingH1 < swingH2 and swingL1 < swingL2 ? "BEARISH" : "MIXED"
+bool breakUp   = not na(swingH1) and close > swingH1 and close[1] <= swingH1
+bool breakDown = not na(swingL1) and close < swingL1 and close[1] >= swingL1
+string structEvent = breakUp ? "BREAK_UP" : breakDown ? "BREAK_DOWN" : "NONE"
+
+// ═════════════════════════════════════════════════════════════════════════════
+// CANDLE ANATOMY
+// ═════════════════════════════════════════════════════════════════════════════
+f_num(float x, string fmt) =>
+    na(x) ? "null" : str.tostring(x, fmt)
+
+f_bool(bool b) =>
+    b ? "true" : "false"
+
+// Shape-based pattern for the current candle. Context (trend, location) is the agent's job.
+f_pattern(float a) =>
+    float o   = open
+    float h   = high
+    float l   = low
+    float c   = close
+    float po  = open[1]
+    float pc  = close[1]
+    float pH  = high[1]
+    float pL  = low[1]
+    float rng = h - l
+    float body = math.abs(c - o)
+    float up  = h - math.max(o, c)
+    float dn  = math.min(o, c) - l
+    string p  = "NONE"
+    if rng <= 0
+        p := "FLAT"
+    else if c > o and pc < po and c >= po and o <= pc
+        p := "BULLISH_ENGULFING"
+    else if c < o and pc > po and o >= pc and c <= po
+        p := "BEARISH_ENGULFING"
+    else if body / rng <= 0.1
+        p := "DOJI"
+    else if dn >= 2 * body and up <= 0.15 * rng
+        p := "HAMMER"
+    else if up >= 2 * body and dn <= 0.15 * rng
+        p := "SHOOTING_STAR"
+    else if body / rng >= 0.9
+        p := c > o ? "BULLISH_MARUBOZU" : "BEARISH_MARUBOZU"
+    else if h < pH and l > pL
+        p := "INSIDE_BAR"
+    else if h > pH and l < pL
+        p := "OUTSIDE_BAR"
+    else if a > 0 and rng >= 1.8 * a
+        p := c > o ? "WIDE_RANGE_BULL" : "WIDE_RANGE_BEAR"
+    p
+
+// JSON body for the current candle. Built on every bar so older candles are read from its history.
+f_candleBody(string pattern) =>
+    float rng = high - low
+    string dir = close > open ? "bull" : close < open ? "bear" : "flat"
+    string s = '"o":' + f_num(open, format.mintick)
+    s += ',"h":' + f_num(high, format.mintick)
+    s += ',"l":' + f_num(low, format.mintick)
+    s += ',"c":' + f_num(close, format.mintick)
+    s += ',"v":' + f_num(volume, "#.####")
+    s += ',"dir":"' + dir + '"'
+    s += ',"body_pct":' + f_num(rng > 0 ? math.abs(close - open) / rng * 100 : 0.0, "#.#")
+    s += ',"range_atr":' + f_num(atrV > 0 ? rng / atrV : na, "#.##")
+    s += ',"pattern":"' + pattern + '"'
+    s
+
+float cRng      = high - low
+float cBody     = math.abs(close - open)
+float cBodyPct  = cRng > 0 ? cBody / cRng * 100 : 0.0
+float cUpPct    = cRng > 0 ? (high - math.max(open, close)) / cRng * 100 : 0.0
+float cDnPct    = cRng > 0 ? (math.min(open, close) - low) / cRng * 100 : 0.0
+float cRangeAtr = atrV > 0 ? cRng / atrV : na
+float cClosePos = cRng > 0 ? (close - low) / cRng * 100 : 50.0
+float cGapPct   = close[1] > 0 ? (open - close[1]) / close[1] * 100 : na
+string cDir     = bullBar ? "bull" : bearBar ? "bear" : "flat"
+string cPattern = f_pattern(atrV)
+string candleBody = (packetMode != "Kapalı" or showPreview) ? f_candleBody(cPattern) : ""
+var array<string> recentBodies = array.new_string()
+if (packetMode != "Kapalı" or showPreview) and barstate.isconfirmed
+    array.push(recentBodies, candleBody)
+    if array.size(recentBodies) > recentCount
+        array.shift(recentBodies)
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SETUPS AND TRADE TRACKING (closed bars only)
+// ═════════════════════════════════════════════════════════════════════════════
+bool longCond  = longScore >= scoreThreshold and longScore[1] < scoreThreshold and regime != "TREND_DOWN" and not (blockHighVol and regime == "HIGH_VOLATILITY")
+bool shortCond = shortScore >= scoreThreshold and shortScore[1] < scoreThreshold and regime != "TREND_UP" and not (blockHighVol and regime == "HIGH_VOLATILITY")
+bool longSig   = longCond and not shortCond and barstate.isconfirmed
+bool shortSig  = shortCond and not longCond and barstate.isconfirmed
+
+var int    tSide     = 0
+var string tSideStr  = "NONE"
+var string tStatus   = "NONE"
+var float  tEntry    = na
+var float  tStop     = na
+var float  tT1       = na
+var float  tT2       = na
+var int    tBar      = na
+var int    lastSigBar  = na
+var string lastSigSide = "NONE"
+bool tradeUpdate = false
+bool openedLong  = false
+bool openedShort = false
+
+if barstate.isconfirmed
+    string statusBefore = tStatus
+    // 1) Update the open trade with this bar's range (stop checked first: conservative)
+    if tSide != 0 and bar_index > tBar
+        if tSide == 1
+            if low <= tStop
+                tStatus := tStatus == "TARGET_1_HIT" ? "STOPPED_AFTER_T1" : "STOPPED"
+                tSide := 0
+            else if high >= tT2
+                tStatus := "TARGET_2_HIT"
+                tSide := 0
+            else if high >= tT1 and tStatus == "ACTIVE"
+                tStatus := "TARGET_1_HIT"
+        else
+            if high >= tStop
+                tStatus := tStatus == "TARGET_1_HIT" ? "STOPPED_AFTER_T1" : "STOPPED"
+                tSide := 0
+            else if low <= tT2
+                tStatus := "TARGET_2_HIT"
+                tSide := 0
+            else if low <= tT1 and tStatus == "ACTIVE"
+                tStatus := "TARGET_1_HIT"
+    // 2) Open a new setup. A setup in the same direction as an open trade is ignored;
+    //    an opposite setup replaces the open trade.
+    if longSig and tSide != 1
+        openedLong := true
+        tSide := 1
+        tSideStr := "LONG"
+        tEntry := close
+        tStop := close - stopAtr * atrV
+        float riskL = tEntry - tStop
+        tT1 := tEntry + t1R * riskL
+        tT2 := tEntry + t2R * riskL
+        tBar := bar_index
+        tStatus := "ACTIVE"
+        lastSigBar := bar_index
+        lastSigSide := "LONG"
+    else if shortSig and tSide != -1
+        openedShort := true
+        tSide := -1
+        tSideStr := "SHORT"
+        tEntry := close
+        tStop := close + stopAtr * atrV
+        float riskS = tStop - tEntry
+        tT1 := tEntry - t1R * riskS
+        tT2 := tEntry - t2R * riskS
+        tBar := bar_index
+        tStatus := "ACTIVE"
+        lastSigBar := bar_index
+        lastSigSide := "SHORT"
+    tradeUpdate := tStatus != statusBefore and not openedLong and not openedShort
+
+string eventStr = openedLong ? "LONG_SETUP" : openedShort ? "SHORT_SETUP" : tradeUpdate ? "TRADE_UPDATE" : "BAR_CLOSE"
+string stateCode = "LENS|" + syminfo.ticker + "|" + timeframe.period + "|" + regime + "|L" + str.tostring(longScore) + "|S" + str.tostring(shortScore) + "|" + tSideStr + ":" + tStatus
+
+// Grafik için spot sinyalleri. Endeks ile üst dilim yalnızca tamamlanmış mumlardan gelir.
+int chartSeconds = timeframe.in_seconds()
+string automaticTf = switch
+    chartSeconds < 3600 => "60"
+    chartSeconds < timeframe.in_seconds("1D") => "1D"
+    chartSeconds < timeframe.in_seconds("1W") => "1W"
+    chartSeconds < timeframe.in_seconds("1M") => "1M"
+    chartSeconds < timeframe.in_seconds("12M") => "12M"
+    => timeframe.period
+string spotTf = autoHtf ? automaticTf : manualHtf
+bool spotTfValid = timeframe.in_seconds(spotTf) > chartSeconds
+string requestedSpotTf = spotTfValid ? spotTf : timeframe.period
+[upperClose, upperEma, upperHistory] = request.security(syminfo.tickerid, requestedSpotTf, [close[1], ta.ema(close, htfEmaLen)[1], close[htfEmaLen]], lookahead = barmerge.lookahead_on)
+bool upperReady = spotTfValid and not na(upperHistory) and not na(upperEma) and not na(upperClose)
+bool upperUp = upperReady and upperClose > upperEma
+bool upperDown = upperReady and upperClose < upperEma
+
+bool bistStock = syminfo.prefix == "BIST" and syminfo.type == "stock"
+bool showIndex = bistStock and indexMode != "Kapalı"
+bool requireIndex = bistStock and indexMode == "Zorunlu onay"
+string indexTf = chartSeconds <= timeframe.in_seconds("1D") ? "1D" : timeframe.period
+[indexClose, indexEma, indexHistory] = request.security("BIST:XU100", indexTf, [close[1], ta.ema(close, 50)[1], close[50]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+bool indexReady = not na(indexClose) and not na(indexEma) and not na(indexHistory)
+bool indexUp = indexReady and indexClose > indexEma
+bool indexOk = not requireIndex or indexUp
+
+[stLine, stDirection] = ta.supertrend(stFactor, stLen)
+bool stUp = not na(stLine) and stDirection < 0
+float normAtrRank = ta.percentrank(close > 0 ? 100.0 * atrV / close : na, atrPctLen)
+bool spotHighVol = normAtrRank >= highVolPct
+int spotBuyScore = lTrend + lMom + lStr + lVol + (upperUp ? 20 : upperDown ? 0 : 10)
+int spotSellScore = sTrend + sMom + sStr + sVol + (upperDown ? 20 : upperUp ? 0 : 10)
+bool enoughBars = bar_index + 1 >= math.max(emaSlowLen, math.max(emaFastLen, emaMidLen)) and not na(rsiV) and not na(adxV) and not na(emaS[slopeLen]) and not na(stLine) and not na(volAvg) and volAvg > 0 and atrV > 0 and (not blockHighVol or not na(normAtrRank))
+bool comparable = chart.is_standard and enoughBars and upperReady
+bool directionOk = stUp and close > emaM and diPlus > diMinus and adxV >= adxTrend
+bool liquidBar = volume > 0 and high > low
+
+f_netReturn(float entryPrice, float exitPrice) =>
+    float cost = sideCost / 100.0
+    exitPrice * (1.0 - cost) / (entryPrice * (1.0 + cost)) - 1.0
+
+float estimatedRisk = math.min(stopAtr * atrV, close)
+float netT1Pct = close > 0 ? 100.0 * f_netReturn(close, close + t1R * estimatedRisk) : na
+bool enoughRoom = minNetT1 == 0 or (not na(netT1Pct) and netT1Pct >= minNetT1)
+bool allowed = comparable and liquidBar and upperUp and indexOk and (not blockHighVol or not spotHighVol) and directionOk and spotBuyScore >= scoreThreshold and enoughRoom
+// Tüm giriş koşullarının birlikte sağlanmaya başladığı kapanış bir fırsattır.
+bool spotEdge = allowed and not allowed[1]
+
+// Kod, paneldeki ilk giriş gerekçesinin CSV karşılığıdır (0 = uygun).
+int entryReasonCode = switch
+    not chart.is_standard => 1
+    not spotTfValid => 2
+    not enoughBars => 3
+    not liquidBar => 4
+    not upperReady => 5
+    not upperUp => 6
+    blockHighVol and spotHighVol => 7
+    not stUp => 8
+    not directionOk => 9
+    spotBuyScore < scoreThreshold => 10
+    not enoughRoom => 11
+    requireIndex and not indexReady => 12
+    not indexOk => 13
+    => 0
+
+f_waitReason() =>
+    switch entryReasonCode
+        1 => "Standart mum grafiği gerekli"
+        2 => "Daha büyük bir üst dilim seç"
+        3 => "Gösterge geçmişi veya hacim yetersiz"
+        4 => "Mumda hacim veya fiyat aralığı yok"
+        5 => "Üst dilim geçmişi yetersiz"
+        6 => "Üst dilim yükselişi onaylamıyor"
+        7 => "Oynaklık sınırın üzerinde"
+        8 => "Supertrend aşağı"
+        9 => "Eğilim henüz yeterince güçlü değil"
+        10 => "Alış puanı " + str.tostring(spotBuyScore) + " / " + str.tostring(scoreThreshold)
+        11 => "İlk hedef net " + str.tostring(netT1Pct, "0.00") + "% · alt sınır " + str.tostring(minNetT1, "0.00") + "%"
+        12 => "Zorunlu XU100 verisi eksik"
+        13 => "Zorunlu XU100 onayı yok"
+        => "Alış koşulları onaylandı"
+
+// Eylem kapanışta doğar. İki karşılaştırma sütunu aynı açılış ve maliyet modelini çalıştırır.
+type SpotBook
+    int action = 0
+    int pending = 0
+    float signalAtr = na
+    float entry = na
+    int entryTime = na
+    float risk = na
+    string reason = ""
+    int closed = 0
+    int wins = 0
+    float sumReturn = 0.0
+    float gains = 0.0
+    float losses = 0.0
+    float capital = 1.0
+
+method step(SpotBook book, bool entrySignal, string waitReason) =>
+    // Son kapanışta sıraya giren sinyal şu mumun açılışında fiyatlanır.
+    if book.pending == 1
+        book.entry := open
+        book.entryTime := time
+        book.risk := math.min(stopAtr * book.signalAtr, book.entry)
+    else if book.pending == -1
+        if book.entryTime >= testStart and time <= testEnd
+            float result = f_netReturn(book.entry, open)
+            book.closed := book.closed + 1
+            book.wins := book.wins + (result > 0 ? 1 : 0)
+            book.gains := book.gains + math.max(result, 0.0)
+            book.losses := book.losses + math.max(-result, 0.0)
+            book.sumReturn := book.sumReturn + result
+            book.capital := book.capital * (1.0 + result)
+        book.entry := na
+        book.entryTime := na
+        book.risk := na
+    book.pending := 0
+
+    if barstate.isconfirmed
+        book.action := 0
+        if not na(book.entry)
+            book.reason := switch
+                close <= book.entry - book.risk => "Zarar kes seviyesine ulaşıldı"
+                close >= book.entry + t2R * book.risk => "İkinci hedefe ulaşıldı"
+                not na(stLine) and stDirection > 0 => "Supertrend aşağı döndü"
+                => ""
+            if book.reason != ""
+                book.action := -1
+            else
+                book.reason := "Pozisyon açık"
+        else if entrySignal
+            book.action := 1
+            book.signalAtr := atrV
+            book.reason := "Alış koşulları onaylandı"
+        else
+            book.reason := waitReason
+
+        if book.action != 0
+            book.pending := book.action
+    book.action
+
+var SpotBook spot = SpotBook.new()
+var SpotBook classic = SpotBook.new()
+bool buyFilled = barstate.isconfirmed and spot.pending == 1
+bool sellFilled = barstate.isconfirmed and spot.pending == -1
+string entryReason = f_waitReason()
+int actionNow = spot.step(spotEdge, entryReason)
+// Referans, dosyadaki gerçek LONG etiketini kaynak alır. Çıkış ve maliyet modeli spottur.
+int classicAction = classic.step(comparable and openedLong, "")
+bool sellNow = barstate.isconfirmed and actionNow == -1
+// Alış alarmı simülasyondaki pozisyondan bağımsızdır.
+bool buyNow = barstate.isconfirmed and spotEdge
+var int lastAlertBar = na
+var int lastAlertAction = 0
+if buyNow or sellNow
+    lastAlertBar := bar_index
+    lastAlertAction := buyNow ? 1 : -1
+
+// İlk hedef sadece bir kez, pozisyon hâlâ açıkken ve kapanışla onaylanır.
+var bool firstTargetSeen = false
+if buyFilled
+    firstTargetSeen := false
+bool firstTargetNow = barstate.isconfirmed and not sellNow and not firstTargetSeen and not na(spot.entry) and close >= spot.entry + t1R * spot.risk
+if firstTargetNow
+    firstTargetSeen := true
+
+// ═════════════════════════════════════════════════════════════════════════════
+// JSON PACKET FOR AI AGENTS (schema: ai-agent-lens/v1, see docs/PACKET_SCHEMA.md)
+// ═════════════════════════════════════════════════════════════════════════════
+f_packet() =>
+    string fp = format.mintick
+    string t  = str.format_time(time_close, "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC")
+    string pk = '{"schema":"ai-agent-lens/v1"'
+    pk += ',"event":"' + eventStr + '"'
+    pk += ',"symbol":"' + syminfo.prefix + ":" + syminfo.ticker + '"'
+    pk += ',"timeframe":"' + timeframe.period + '"'
+    pk += ',"time":"' + t + '"'
+    pk += ',"state_code":"' + stateCode + '"'
+    // Candle breakdown
+    pk += ',"candle":{"open":' + f_num(open, fp) + ',"high":' + f_num(high, fp) + ',"low":' + f_num(low, fp) + ',"close":' + f_num(close, fp)
+    pk += ',"volume":' + f_num(volume, "#.####") + ',"direction":"' + cDir + '"'
+    pk += ',"body_pct":' + f_num(cBodyPct, "#.#") + ',"upper_wick_pct":' + f_num(cUpPct, "#.#") + ',"lower_wick_pct":' + f_num(cDnPct, "#.#")
+    pk += ',"range_atr":' + f_num(cRangeAtr, "#.##") + ',"close_position_pct":' + f_num(cClosePos, "#.#") + ',"gap_pct":' + f_num(cGapPct, "#.###")
+    pk += ',"closed_above_prev_high":' + f_bool(close > high[1]) + ',"closed_below_prev_low":' + f_bool(close < low[1])
+    pk += ',"pattern":"' + cPattern + '"}'
+    // Recent candles, oldest first
+    string rc = "["
+    for [i, body] in recentBodies
+        int k = array.size(recentBodies) - i - 1
+        rc += '{"bars_ago":' + str.tostring(k) + "," + body + "}" + (k > 0 ? "," : "")
+    pk += ',"recent_candles":' + rc + "]"
+    // Context
+    pk += ',"regime":"' + regime + '"'
+    pk += ',"trend":{"ema_fast":' + f_num(emaF, fp) + ',"ema_mid":' + f_num(emaM, fp) + ',"ema_slow":' + f_num(emaS, fp)
+    pk += ',"stack":"' + stackStr + '","slow_slope":"' + slopeStr + '","htf":"' + htfTf + '","htf_bias":"' + htfBiasStr + '"}'
+    pk += ',"momentum":{"rsi":' + f_num(rsiV, "#.##") + ',"macd_hist":' + f_num(macdHist, "#.######") + ',"macd_hist_rising":' + f_bool(macdHist > macdHist[1]) + '}'
+    pk += ',"strength":{"adx":' + f_num(adxV, "#.##") + ',"di_plus":' + f_num(diPlus, "#.##") + ',"di_minus":' + f_num(diMinus, "#.##") + '}'
+    pk += ',"volatility":{"atr":' + f_num(atrV, fp) + ',"atr_percentile":' + f_num(atrPct, "#.#") + '}'
+    pk += ',"volume":{"relative":' + f_num(relVol, "#.##") + '}'
+    pk += ',"structure":{"bias":"' + structBias + '","event":"' + structEvent + '","last_swing_high":' + f_num(swingH1, fp) + ',"last_swing_low":' + f_num(swingL1, fp) + '}'
+    pk += ',"levels":{"prev_day_high":' + f_num(pdh, fp) + ',"prev_day_low":' + f_num(pdl, fp) + ',"vwap":' + f_num(vwapV, fp) + '}'
+    // Scores
+    pk += ',"scores":{"long":' + str.tostring(longScore) + ',"short":' + str.tostring(shortScore) + ',"threshold":' + str.tostring(scoreThreshold)
+    pk += ',"long_factors":{"trend":' + str.tostring(lTrend) + ',"momentum":' + str.tostring(lMom) + ',"strength":' + str.tostring(lStr) + ',"volume":' + str.tostring(lVol) + ',"htf":' + str.tostring(lHtf) + '}'
+    pk += ',"short_factors":{"trend":' + str.tostring(sTrend) + ',"momentum":' + str.tostring(sMom) + ',"strength":' + str.tostring(sStr) + ',"volume":' + str.tostring(sVol) + ',"htf":' + str.tostring(sHtf) + '}}'
+    // Trade map
+    pk += ',"trade":{"side":"' + tSideStr + '","status":"' + tStatus + '","entry":' + f_num(tEntry, fp) + ',"stop":' + f_num(tStop, fp)
+    pk += ',"target_1":' + f_num(tT1, fp) + ',"target_2":' + f_num(tT2, fp) + ',"bars_since_entry":' + (na(tBar) ? "null" : str.tostring(bar_index - tBar)) + '}'
+    pk += ',"last_setup":{"side":"' + lastSigSide + '","bars_ago":' + (na(lastSigBar) ? "null" : str.tostring(bar_index - lastSigBar)) + '}'
+    pk += '}'
+    pk
+
+// Ekranda yalnızca spot işlemler görünür. Klasik JSON seçilirse kendi v1 olaylarını kullanır.
+bool wantPacket = not sendTelegram and (packetMode == "Her kapanış" or (packetMode == "Klasik sinyal ve işlem güncellemesi" and eventStr != "BAR_CLOSE"))
+var string lastPacket = ""
+if (barstate.islastconfirmedhistory or (barstate.isrealtime and barstate.isconfirmed)) and (showPreview or wantPacket)
+    lastPacket := f_packet()
+    if barstate.isrealtime and wantPacket
+        alert(lastPacket, alert.freq_once_per_bar_close)
+var label previewLabel = na
+if showPreview and barstate.islast
+    label.delete(previewLabel)
+    previewLabel := label.new(bar_index + 10, close, lastPacket, style = label.style_label_left, color = C_HEAD, textcolor = C_TEXT, size = size.tiny, textalign = text.align_left)
+
+// alertcondition sabit metin ister. İzleme listesi alarmına kimliği sayısal plot ile aktar.
+emaDisplay = showEmas ? display.pane + display.data_window : display.data_window
+stDisplay = showSt ? display.pane + display.data_window : display.data_window
+plot(telegramChatReady ? telegramChatNumber : na, "Telegram sohbet ID", format = format.price, precision = 0, display = display.none)
+// Liste alarmı yalnızca ilk 20 plot serisini okuyabilir.
+plot(spotBuyScore, "QS2_buy_score", display = display.data_window)
+plot(spotSellScore, "QS2_sell_score", display = display.data_window)
+plot(rsiV, "QS2_rsi", display = display.data_window)
+plot(macdLine, "QS2_macd", display = display.data_window)
+plot(macdSignal, "QS2_macd_signal", display = display.data_window)
+plot(macdHist, "QS2_macd_hist", display = display.data_window)
+plot(adxV, "QS2_adx", display = display.data_window)
+plot(atrV, "QS2_atr", display = display.data_window)
+plot(relVol, "QS2_relative_volume", display = display.data_window)
+pFast = plot(emaF, "QS2_ema_fast", color = C_CYAN, display = emaDisplay)
+plot(stLine, "QS2_supertrend", color = stUp ? color.new(C_BULL, 28) : color.new(C_BEAR, 28), style = plot.style_linebr, display = stDisplay)
+plot(indexReady ? indexClose : na, "QS2_xu100_close", display = display.data_window)
+plot(indexReady ? indexEma : na, "QS2_xu100_ema50", display = display.data_window)
+plot(buyNow ? close - estimatedRisk : na, "QS2_signal_stop", display = display.data_window)
+plot(buyNow ? close + t1R * estimatedRisk : na, "QS2_signal_t1", display = display.data_window)
+plot(buyNow ? close + t2R * estimatedRisk : na, "QS2_signal_t2", display = display.data_window)
+plot(netT1Pct, "QS2_t1_est_net_pct", display = display.data_window)
+plot(time_close, "QS2_close_time_ms", precision = 0, display = display.none)
+alertcondition(buyNow and telegramChatReady, "Quantora Signal AL", '{"chat_id":"{{plot("Telegram sohbet ID")}}","text":"Quantora Signal · AL · {{ticker}} · {{interval}} · Sinyal kapanışı {{close}}"}')
+alertcondition(bistStock and buyNow, "Quantora Liste AL", '{"schema":"quantora/watchlist/v1","symbol":"{{exchange}}:{{ticker}}","timeframe":"{{interval}}","bar_open":"{{time}}","open":"{{open}}","high":"{{high}}","low":"{{low}}","close":"{{close}}","volume":"{{volume}}","closed_at_ms":"{{plot("QS2_close_time_ms")}}","buy_score":"{{plot("QS2_buy_score")}}","sell_score":"{{plot("QS2_sell_score")}}","rsi":"{{plot("QS2_rsi")}}","macd":"{{plot("QS2_macd")}}","macd_signal":"{{plot("QS2_macd_signal")}}","macd_hist":"{{plot("QS2_macd_hist")}}","adx":"{{plot("QS2_adx")}}","atr":"{{plot("QS2_atr")}}","relative_volume":"{{plot("QS2_relative_volume")}}","ema_fast":"{{plot("QS2_ema_fast")}}","supertrend":"{{plot("QS2_supertrend")}}","xu100_close":"{{plot("QS2_xu100_close")}}","xu100_ema50":"{{plot("QS2_xu100_ema50")}}","signal_stop":"{{plot("QS2_signal_stop")}}","signal_t1":"{{plot("QS2_signal_t1")}}","signal_t2":"{{plot("QS2_signal_t2")}}","t1_est_net_pct":"{{plot("QS2_t1_est_net_pct")}}"}')
+alertcondition(sellNow, "Quantora Signal SAT", "Quantora Signal · Model SAT · {{ticker}} · {{interval}} · Sinyal kapanışı {{close}}")
+plot(buyNow ? 1 : sellNow ? -1 : 0, "QS2_spot_action", display = display.data_window)
+f_jsonEscape(string value) =>
+    string escaped = str.replace_all(value, "\\", "\\\\")
+    escaped := str.replace_all(escaped, '"', '\\"')
+    str.replace_all(escaped, "\n", "\\n")
+
+if sendTelegram and barstate.isrealtime and bistStock and (buyNow or sellNow or (telegramT1 and firstTargetNow))
+    string eventName = buyNow ? "AL" : sellNow ? "MODEL SAT" : "MODEL HEDEF 1"
+    float entryRef = buyNow ? close : spot.entry
+    float riskRef = buyNow ? estimatedRisk : spot.risk
+    string msg = "Quantora Signal · " + eventName + " · " + syminfo.ticker + " · " + timeframe.period
+    msg += "\nMum kapanışı: " + str.format_time(time_close, "dd.MM.yyyy HH:mm", "Europe/Istanbul") + " (TSİ)"
+    msg += "\nKapanış: " + str.tostring(close, format.mintick) + " " + syminfo.currency
+    msg += "\n" + (buyNow ? "Referans giriş: " : "Model girişi: ") + str.tostring(entryRef, format.mintick)
+    msg += "\nZarar kes: " + str.tostring(entryRef - riskRef, format.mintick)
+    msg += "\nHedef 1: " + str.tostring(entryRef + t1R * riskRef, format.mintick)
+    msg += " · Hedef 2: " + str.tostring(entryRef + t2R * riskRef, format.mintick)
+    if buyNow
+        msg += "\nHedef 1 tahmini net: %" + str.tostring(netT1Pct, "0.00") + " · AL puanı: " + str.tostring(spotBuyScore) + "/100"
+        msg += "\nReferans fiyat sinyal mumunun kapanışıdır."
+        if sellNow
+            msg += "\nSimülasyondaki önceki işlem için çıkış: " + spot.reason
+        else if telegramT1 and firstTargetNow
+            msg += "\nSimülasyondaki önceki işlemin ilk hedefi de onaylandı."
+    else
+        msg += "\n" + (sellNow ? spot.reason : "İlk hedef kapanışla onaylandı. Model pozisyonu açık.")
+    alert('{"chat_id":"' + telegramChatId + '","text":"' + f_jsonEscape(msg) + '"}', alert.freq_once_per_bar_close)
+else if not sendTelegram and packetMode == "Kapalı" and (buyNow or sellNow)
+    string actionText = buyNow ? "AL" : "Model SAT"
+    alert("Quantora Signal · " + actionText + " · " + syminfo.ticker + " · " + timeframe.period + " · Kapanış " + str.tostring(close, format.mintick) + " · " + (buyNow ? entryReason : spot.reason), alert.freq_once_per_bar_close)
+
+// Görünüm anahtarları yalnız çizimi açar. CSV ve Veri Penceresi aynı seriyi okur.
+levelDisplay = showLevels ? display.pane + display.data_window : display.data_window
+structureDisplay = showStructure ? display.pane + display.data_window : display.data_window
+pMid = plot(emaM, "QS2_ema_mid", color = C_WARN, display = emaDisplay)
+fill(pFast, pMid, color = not showEmas ? na : emaF > emaM ? color.new(C_BULL, 87) : color.new(C_BEAR, 87), title = "EMA şeridi")
+plot(emaS, "QS2_ema_slow", color = C_PURPLE, linewidth = 2, display = emaDisplay)
+bool dailyLevelChart = chartSeconds <= timeframe.in_seconds("1D")
+plot(dailyLevelChart ? pdh : na, "QS2_prev_day_high", color = C_NEUT, style = plot.style_circles, display = levelDisplay)
+plot(dailyLevelChart ? pdl : na, "QS2_prev_day_low", color = C_NEUT, style = plot.style_circles, display = levelDisplay)
+plot(timeframe.isintraday ? vwapV : na, "QS2_session_vwap", color = color.silver, display = levelDisplay)
+plot(barstate.isconfirmed ? ph : na, "QS2_pivot_high", color = C_BEAR, style = plot.style_circles, display = structureDisplay)
+plot(barstate.isconfirmed ? pl : na, "QS2_pivot_low", color = C_BULL, style = plot.style_circles, display = structureDisplay)
+plotshape(breakUp and barstate.isconfirmed, "QS2_break_up", shape.triangleup, location.belowbar, C_BULL, size = size.tiny, text = "Kırılım", textcolor = C_BULL, display = structureDisplay)
+plotshape(breakDown and barstate.isconfirmed, "QS2_break_down", shape.triangledown, location.abovebar, C_BEAR, size = size.tiny, text = "Kırılım", textcolor = C_BEAR, display = structureDisplay)
+
+barcolor(colorCandles ? (spotBuyScore > spotSellScore ? color.new(C_BULL, 35) : spotSellScore > spotBuyScore ? color.new(C_BEAR, 35) : C_NEUT) : na, title = "Puan rengi")
+bgcolor(showRegimeBg ? (spotHighVol ? color.new(C_WARN, 92) : trendUp ? color.new(C_BULL, 93) : trendDown ? color.new(C_BEAR, 93) : na) : na, title = "Piyasa durumu")
+
+if showMarkers and buyNow
+    string detail = "AL puanı " + str.tostring(spotBuyScore) + "/100\nÜst dilim " + spotTf + " · Supertrend yukarı\nModel pozisyonundan bağımsız giriş sinyali."
+    label.new(bar_index, low, "AL", yloc = yloc.belowbar, style = label.style_label_up, color = C_BULL, textcolor = #06140C, size = size.small, tooltip = detail)
+if showMarkers and sellNow
+    label.new(bar_index, high, "SAT", yloc = yloc.abovebar, style = label.style_label_down, color = C_BEAR, textcolor = color.white, size = size.small, tooltip = spot.reason + "\nTestte sonraki mum açılışı kullanılır.")
+
+var box riskBox = na
+var box rewardBox = na
+var line firstTargetLine = na
+if showTrade and barstate.isconfirmed
+    if buyFilled
+        riskBox := box.new(bar_index, spot.entry, bar_index + 1, spot.entry - spot.risk, border_color = color.new(C_BEAR, 55), bgcolor = color.new(C_BEAR, 87), text = "Risk 1R", text_color = C_BEAR, text_size = size.tiny)
+        rewardBox := box.new(bar_index, spot.entry + t2R * spot.risk, bar_index + 1, spot.entry, border_color = color.new(C_BULL, 55), bgcolor = color.new(C_BULL, 89), text = "Hedef 2", text_color = C_BULL, text_size = size.tiny)
+        firstTargetLine := line.new(bar_index, spot.entry + t1R * spot.risk, bar_index + 1, spot.entry + t1R * spot.risk, color = C_BULL, style = line.style_dashed)
+    if not na(riskBox) and (not na(spot.entry) or sellFilled)
+        int rightEdge = sellFilled ? bar_index : bar_index + 1
+        box.set_right(riskBox, rightEdge)
+        box.set_right(rewardBox, rightEdge)
+        line.set_x2(firstTargetLine, rightEdge)
+
+plot(volume, "QS2_volume", display = display.data_window)
+plot(volAvg, "QS2_volume_avg", display = display.data_window)
+plot(diPlus, "QS2_di_plus", display = display.data_window)
+plot(diMinus, "QS2_di_minus", display = display.data_window)
+plot(normAtrRank, "QS2_atr_pct_rank", display = display.data_window)
+// +2 yüksek oynaklık, +1 yükseliş, -1 düşüş, 0 yatay.
+plot(na(normAtrRank) or na(adxV) or na(emaS[slopeLen]) ? na : spotHighVol ? 2 : trendUp ? 1 : trendDown ? -1 : 0, "QS2_regime", display = display.data_window)
+plot(swingH1, "QS2_last_swing_high", display = display.data_window)
+plot(swingL1, "QS2_last_swing_low", display = display.data_window)
+plot(upperReady ? (upperUp ? 1 : upperDown ? -1 : 0) : na, "QS2_htf_direction", display = display.data_window)
+plot(upperReady ? upperClose : na, "QS2_htf_close", display = display.data_window)
+plot(upperReady ? upperEma : na, "QS2_htf_ema", display = display.data_window)
+plot(indexReady ? (indexUp ? 1 : 0) : na, "QS2_xu100_above_ema50", display = display.data_window)
+plot(scoreThreshold, "QS2_score_threshold", display = display.data_window)
+plot(barstate.isconfirmed ? 1 : 0, "QS2_bar_confirmed", display = display.data_window)
+plot(barstate.isconfirmed ? (allowed ? 1 : 0) : na, "QS2_entry_allowed", display = display.data_window)
+plot(barstate.isconfirmed ? entryReasonCode : na, "QS2_entry_reason", display = display.data_window)
+plot(buyNow ? 1 : 0, "QS2_buy_event", display = display.data_window)
+plot(sellNow ? 1 : 0, "QS2_sell_event", display = display.data_window)
+plot(firstTargetNow ? 1 : 0, "QS2_t1_event", display = display.data_window)
+plot(buyNow ? close : na, "QS2_signal_entry", display = display.data_window)
+plot(not na(spot.entry) ? 1 : 0, "QS2_position_open", display = display.data_window)
+plot(spot.entry, "QS2_model_entry", display = display.data_window)
+plot(spot.entry - spot.risk, "QS2_model_stop", display = display.data_window)
+plot(spot.entry + t1R * spot.risk, "QS2_model_t1", display = display.data_window)
+plot(spot.entry + t2R * spot.risk, "QS2_model_t2", display = display.data_window)
+plot(barstate.isconfirmed ? classicAction : 0, "QS2_classic_action", display = display.data_window)
+
+// Al-tut, iki kural için de veri hazır olduğunda ilk açılışta başlar.
+// Son uygun kapanışta iki yönlü maliyetle değerlenir.
+var float holdEntry = na
+var float holdClose = na
+var int holdFrom = na
+var int holdThrough = na
+if barstate.isconfirmed and time >= testStart and time_close <= testEnd
+    if na(holdEntry) and comparable[1] and open > 0
+        holdEntry := open
+        holdFrom := time
+    if not na(holdEntry)
+        holdClose := close
+        holdThrough := time_close
+float fee = sideCost / 100.0
+float passiveReturn = not na(holdClose) ? holdClose * (1.0 - fee) / (holdEntry * (1.0 + fee)) - 1.0 : na
+plot(spot.closed > 0 ? 100 * (spot.capital - 1) : na, "QS2_model_net_pct", display = display.data_window)
+plot(classic.closed > 0 ? 100 * (classic.capital - 1) : na, "QS2_classic_net_pct", display = display.data_window)
+
+f_percent(float fraction) =>
+    na(fraction) ? "—" : "%" + str.replace_all(str.tostring(100.0 * fraction, "0.0"), ".", ",")
+
+f_count(SpotBook b) =>
+    str.tostring(b.wins) + "/" + str.tostring(b.closed)
+
+f_winRate(SpotBook b) =>
+    f_percent(b.closed > 0 ? float(b.wins) / b.closed : na)
+
+f_average(SpotBook b) =>
+    f_percent(b.closed > 0 ? b.sumReturn / b.closed : na)
+
+f_pf(SpotBook b) =>
+    b.losses > 0 ? str.replace_all(str.tostring(b.gains / b.losses, "0.00"), ".", ",") : b.gains > 0 ? "∞" : "—"
+
+f_net(SpotBook b) =>
+    f_percent(b.closed > 0 ? b.capital - 1.0 : na)
+
+f_pos(string pos) =>
+    switch pos
+        "Sol üst" => position.top_left
+        "Sol alt" => position.bottom_left
+        "Sağ alt" => position.bottom_right
+        "Sağ orta" => position.middle_right
+        => position.top_right
+
+string panelSize = panelSizeIn == "Çok küçük" ? size.tiny : panelSizeIn == "Normal" ? size.normal : size.small
+const int PANEL_ROWS = 22
+var table panel = table.new(f_pos(panelPosIn), 2, PANEL_ROWS, bgcolor = C_BG, frame_color = C_HEAD, frame_width = 1)
+f_row(int row, string key, string val, color tint) =>
+    table.cell(panel, 0, row, key, text_color = color.silver, bgcolor = C_BG, text_size = panelSize, text_halign = text.align_left)
+    table.cell(panel, 1, row, val, text_color = tint, bgcolor = C_BG, text_size = panelSize, text_halign = text.align_right)
+
+if showPanel and barstate.islast
+    table.clear(panel, 0, 0, 1, PANEL_ROWS - 1)
+    int back = barstate.isconfirmed ? 0 : 1
+    int lastClosedBar = bar_index - back
+    string posText = spot.pending == 1 ? "Alış bekliyor" : spot.pending == -1 ? "Çıkış bekliyor" : not na(spot.entry) ? "Açık işlem" : "Açık işlem yok"
+    string lastText = na(lastAlertBar) ? "Henüz yok" : (lastAlertAction == 1 ? "AL" : "Model SAT") + " · " + str.tostring(lastClosedBar - lastAlertBar) + " mum önce"
+    string indexText = not indexReady[back] ? "Veri yok" : indexUp[back] ? "EMA 50 üstünde" : "EMA 50 altında veya eşit"
+    bool entryReady = allowed[back]
+    color heroColor = entryReady ? C_BULL : C_HEAD
+    f_row(0, "Quantora Signal", syminfo.ticker + " · " + timeframe.period, C_CYAN)
+    table.cell(panel, 0, 1, "Son kapanış · giriş", text_color = C_TEXT, bgcolor = C_HEAD, text_size = panelSize, text_halign = text.align_left)
+    table.cell(panel, 1, 1, entryReady ? "AL" : "BEKLE", text_color = entryReady ? #06140C : color.white, bgcolor = heroColor, text_size = size.normal)
+    f_row(2, "Simülasyon pozisyonu", posText, C_TEXT)
+    f_row(3, "Giriş gerekçesi", entryReason[back], C_TEXT)
+    f_row(4, "Son sinyal", lastText, C_TEXT)
+    f_row(5, "Alış / satış puanı", str.tostring(spotBuyScore[back]) + " / " + str.tostring(spotSellScore[back]), C_TEXT)
+    int r = 6
+    if showIndex
+        f_row(r, "XU100 · " + indexMode, indexText, C_TEXT)
+        r += 1
+    if not na(spot.entry)
+        f_row(r, "Model giriş / zarar kes", str.tostring(spot.entry, format.mintick) + " / " + str.tostring(spot.entry - spot.risk, format.mintick), C_TEXT)
+        r += 1
+        f_row(r, "Hedef 1 / hedef 2", str.tostring(spot.entry + t1R * spot.risk, format.mintick) + " / " + str.tostring(spot.entry + t2R * spot.risk, format.mintick), C_TEXT)
+        r += 1
+    if fullPanel
+        f_row(r, "Üst dilim · " + spotTf, not upperReady[back] ? "Veri / dilim uygun değil" : upperUp[back] ? "Yukarı" : upperDown[back] ? "Aşağı" : "Yatay", C_TEXT)
+        r += 1
+        f_row(r, "RSI / ADX", str.tostring(rsiV[back], "0.0") + " / " + str.tostring(adxV[back], "0.0"), C_TEXT)
+        r += 1
+        f_row(r, "Oynaklık", na(normAtrRank[back]) ? "Veri yok" : spotHighVol[back] ? "Çok yüksek" : "Sınır içinde", C_TEXT)
+        r += 1
+    if showStats
+        f_row(r, "Geçmiş test", "BIST  |  Klasik AL", C_CYAN)
+        r += 1
+        f_row(r, "Kârlı / kapanan", f_count(spot) + "  |  " + f_count(classic), C_TEXT)
+        r += 1
+        f_row(r, "İsabet", f_winRate(spot) + "  |  " + f_winRate(classic), C_TEXT)
+        r += 1
+        f_row(r, "Ort. net işlem", f_average(spot) + "  |  " + f_average(classic), C_TEXT)
+        r += 1
+        f_row(r, "Kâr faktörü", f_pf(spot) + "  |  " + f_pf(classic), C_TEXT)
+        r += 1
+        f_row(r, "Bileşik net getiri", f_net(spot) + "  |  " + f_net(classic), C_TEXT)
+        r += 1
+        f_row(r, "Al-tut (net)", f_percent(passiveReturn), C_TEXT)
+        r += 1
+        string periodText = na(holdFrom) ? "Yeterli veri yok" : str.format_time(holdFrom, "dd.MM.yy", syminfo.timezone) + " – " + str.format_time(holdThrough, "dd.MM.yy", syminfo.timezone)
+        f_row(r, "Testteki dönem", periodText, C_TEXT)
